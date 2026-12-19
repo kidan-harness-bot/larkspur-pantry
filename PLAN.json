@@ -1,0 +1,9 @@
+{
+  "files": [
+    {
+      "path": "app/policy.py",
+      "purpose": "Implements the decide function returning action, amount_cents, and rules based on delivery days, paid amounts, reason, and unused status.",
+      "rules": []
+    }
+  ]
+}

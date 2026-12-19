@@ -1,0 +1,35 @@
+{
+  "function": "decide",
+  "input_fields": {
+    "days_since_delivery": "Integer number of days since delivery, where delivery day is day 0.",
+    "paid_cents": "Total amount paid for the order in integer cents.",
+    "already_refunded_cents": "Amount already refunded for the order in integer cents.",
+    "reason": "Short enum string describing the request or issue type (e.g., skip, pause, cancel, swap, address_change, missing_item, spoiled_item, unknown).",
+    "unused": "Boolean flag indicating if the item is unused."
+  },
+  "output_fields": {
+    "action": "String representing the decided action (e.g., process_skip, process_pause, process_cancel, process_swap, process_address_change, request_approval, ask_customer, hand_to_person).",
+    "amount_cents": "Integer cents for money movement, 0 if no money moves.",
+    "rules": "List of rule strings or default topic identifiers applied to the decision."
+  },
+  "requirements": [],
+  "examples": [
+    {
+      "input": {
+        "days_since_delivery": 0,
+        "paid_cents": 5000,
+        "already_refunded_cents": 0,
+        "reason": "skip",
+        "unused": true
+      },
+      "output": {
+        "action": "process_skip",
+        "amount_cents": 0,
+        "rules": [
+          "approval_limit"
+        ]
+      },
+      "rule": "Every money movement waits for a person's approval, non-monetary routine requests can be handled."
+    }
+  ]
+}
