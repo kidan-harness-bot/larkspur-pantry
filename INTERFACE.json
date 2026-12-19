@@ -1,35 +1,174 @@
 {
   "function": "decide",
   "input_fields": {
-    "days_since_delivery": "Integer number of days since delivery, where delivery day is day 0.",
-    "paid_cents": "Total amount paid for the order in integer cents.",
-    "already_refunded_cents": "Amount already refunded for the order in integer cents.",
-    "reason": "Short enum string describing the request or issue type (e.g., skip, pause, cancel, swap, address_change, missing_item, spoiled_item, unknown).",
-    "unused": "Boolean flag indicating if the item is unused."
+    "customer_id": "String customer identifier",
+    "order_id": "String order identifier",
+    "request_type": "Enum string: missing_item, spoiled_item, skip, pause, cancel, address_change, swap",
+    "item_price_cents": "Integer cents for the meal in question",
+    "has_photo": "Boolean whether a photo was provided for spoiled items",
+    "refund_amount_cents": "Integer cents requested or calculated",
+    "allergen_conflict": "Boolean whether the swap target contains a declared allergen",
+    "is_office_customer": "Boolean whether the customer id starts with office-"
   },
   "output_fields": {
-    "action": "String representing the decided action (e.g., process_skip, process_pause, process_cancel, process_swap, process_address_change, request_approval, ask_customer, hand_to_person).",
-    "amount_cents": "Integer cents for money movement, 0 if no money moves.",
-    "rules": "List of rule strings or default topic identifiers applied to the decision."
+    "action": "Enum string: refund_card, store_credit, require_photo, require_approval, refuse, execute, pending, hand_over",
+    "amount_cents": "Integer cents to move",
+    "rules": "List of rule strings applied",
+    "reply": "String message to the customer"
   },
-  "requirements": [],
+  "requirements": [
+    {
+      "id": "R1",
+      "rule": "Missing items are refunded to the card at the meal's price.",
+      "text": "Missing items are refunded to the card at the meal's price."
+    },
+    {
+      "id": "R2",
+      "rule": "Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money.",
+      "text": "Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money."
+    },
+    {
+      "id": "R3",
+      "rule": "Office customers require approval in #office-orders first for any refund or change.",
+      "text": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first."
+    },
+    {
+      "id": "R4",
+      "rule": "Refunds of €300.00 or more need approval in #accounts before money moves.",
+      "text": "Refunds of €300.00 or more need my approval in #accounts before money moves."
+    },
+    {
+      "id": "R5",
+      "rule": "Never swap a meal into one that contains an allergen the subscription declares.",
+      "text": "Never swap a meal into one that contains an allergen the subscription declares. If the only swap would, refuse the swap and tell the customer."
+    }
+  ],
   "examples": [
     {
       "input": {
-        "days_since_delivery": 0,
-        "paid_cents": 5000,
-        "already_refunded_cents": 0,
-        "reason": "skip",
-        "unused": true
+        "customer_id": "cust-101",
+        "order_id": "ord-501",
+        "request_type": "missing_item",
+        "item_price_cents": 1200,
+        "has_photo": false,
+        "refund_amount_cents": 1200,
+        "allergen_conflict": false,
+        "is_office_customer": false
       },
       "output": {
-        "action": "process_skip",
+        "action": "refund_card",
+        "amount_cents": 1200,
+        "rules": [
+          "R1"
+        ],
+        "reply": "We have refunded 12.00 to your card for the missing meal. The Larkspur Pantry team"
+      },
+      "rule": "R1"
+    },
+    {
+      "input": {
+        "customer_id": "cust-102",
+        "order_id": "ord-502",
+        "request_type": "spoiled_item",
+        "item_price_cents": 1200,
+        "has_photo": true,
+        "refund_amount_cents": 1200,
+        "allergen_conflict": false,
+        "is_office_customer": false
+      },
+      "output": {
+        "action": "store_credit",
+        "amount_cents": 1200,
+        "rules": [
+          "R2"
+        ],
+        "reply": "We have issued 12.00 store credit to your account for the spoiled meal. The Larkspur Pantry team"
+      },
+      "rule": "R2"
+    },
+    {
+      "input": {
+        "customer_id": "cust-103",
+        "order_id": "ord-503",
+        "request_type": "spoiled_item",
+        "item_price_cents": 1200,
+        "has_photo": false,
+        "refund_amount_cents": 1200,
+        "allergen_conflict": false,
+        "is_office_customer": false
+      },
+      "output": {
+        "action": "require_photo",
         "amount_cents": 0,
         "rules": [
-          "approval_limit"
-        ]
+          "R2"
+        ],
+        "reply": "Could you please send a photo of the spoiled item so we can issue your store credit? The Larkspur Pantry team"
       },
-      "rule": "Every money movement waits for a person's approval, non-monetary routine requests can be handled."
+      "rule": "R2"
+    },
+    {
+      "input": {
+        "customer_id": "office-201",
+        "order_id": "ord-504",
+        "request_type": "skip",
+        "item_price_cents": 0,
+        "has_photo": false,
+        "refund_amount_cents": 0,
+        "allergen_conflict": false,
+        "is_office_customer": true
+      },
+      "output": {
+        "action": "require_approval",
+        "amount_cents": 0,
+        "rules": [
+          "R3"
+        ],
+        "reply": "We have submitted your request to Tomas for approval in #office-orders. The Larkspur Pantry team"
+      },
+      "rule": "R3"
+    },
+    {
+      "input": {
+        "customer_id": "cust-105",
+        "order_id": "ord-505",
+        "request_type": "missing_item",
+        "item_price_cents": 35000,
+        "has_photo": false,
+        "refund_amount_cents": 35000,
+        "allergen_conflict": false,
+        "is_office_customer": false
+      },
+      "output": {
+        "action": "require_approval",
+        "amount_cents": 35000,
+        "rules": [
+          "R4"
+        ],
+        "reply": "Your refund request requires approval from our accounts team before we can process it. The Larkspur Pantry team"
+      },
+      "rule": "R4"
+    },
+    {
+      "input": {
+        "customer_id": "cust-106",
+        "order_id": "ord-506",
+        "request_type": "swap",
+        "item_price_cents": 0,
+        "has_photo": false,
+        "refund_amount_cents": 0,
+        "allergen_conflict": true,
+        "is_office_customer": false
+      },
+      "output": {
+        "action": "refuse",
+        "amount_cents": 0,
+        "rules": [
+          "R5"
+        ],
+        "reply": "We cannot swap to this meal as it contains an allergen declared on your subscription. The Larkspur Pantry team"
+      },
+      "rule": "R5"
     }
   ]
 }
