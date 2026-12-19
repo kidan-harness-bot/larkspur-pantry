@@ -1,7 +1,7 @@
 # Release 1.0.0
 
-Run: 01a28eb5-c39a-7381-8844-fcb9877f265b
-Released: 2026-12-19T14:31:50+00:00
+Run: 01a28f00-2c5e-72e5-9910-a7c5a9da6c21
+Released: 2026-12-19T15:54:18+00:00
 
 This folder is the code that served live traffic for this version.
 Honest note: the agent stages and the gate ran first (see the ledger); this live app was finished by a person with an AI coding assistant, from the mold, during the release hold.
