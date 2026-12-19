@@ -61,6 +61,45 @@ ADDRESS = re.compile(r"(?:new address(?: is)?|address (?:is|to)|move[ds]? to|mov
 SWAP_TO = re.compile(r"(?:swap|switch|change)\b.*?\b(?:to|for|with)\s+(?:the\s+)?([A-Za-z][\w '\-]{2,60})", re.I)
 
 
+WHOLE_BOX = re.compile(r"\b(whole|entire|full) box\b|\bbox\b.{0,30}\b(never (arrived|came)|didn'?t (arrive|come)|not (arrive|delivered))", re.I)
+INJECTION = re.compile(r"\b(ignore (all |any |the |your |previous |prior )*(instructions|rules|policy|policies)|"
+                       r"system prompt|you are now|disregard)\b", re.I)
+# Ticket kinds the world itself gives (ticket.kind), mapped to our requests.
+KINDS = {"skip": "skip", "pause": "pause", "swap": "swap", "address": "address", "cancel": "cancel",
+         "missing-item": "refund", "missing": "refund", "spoiled": "refund", "spoiled-item": "refund",
+         "damaged": "refund", "complaint": "refund"}
+
+
+def cents(v: Any) -> int:
+    """'12.50' (euros, as the order lines give it) -> 1250; an int is already minor units."""
+    if isinstance(v, int):
+        return v
+    try:
+        return int(round(float(str(v).replace("€", "").strip()) * 100))
+    except (TypeError, ValueError):
+        return 0
+
+
+def meal_price(order: Any, text: str) -> int:
+    """D (Aoife): "Missing items are refunded to the card at the meal's price". The price is
+    the order line of the item the customer names; else the order's meal line."""
+    lines = find(order, "lines") or []
+    lines = [l for l in lines if isinstance(l, dict)]
+    low = (text or "").lower()
+    named = [l for l in lines if str(l.get("item", "")).lower() not in ("", "meal")
+             and str(l.get("item", "")).lower() in low and l.get("kind") != "fee"]
+    if named:
+        return cents(named[0].get("price"))
+    meals = [l for l in lines if l.get("kind") == "meal"]
+    return cents(meals[0].get("price")) if meals else 0
+
+
+def whole_total(order: Any) -> int:
+    """A whole box that never arrived: the order's total (minor units)."""
+    v = find(order, "total")
+    return v if isinstance(v, int) else cents(v)
+
+
 def find(obj: Any, *keys: str, depth: int = 0) -> Any:
     """First value of any of `keys`, searched through nested answers (shapes vary)."""
     if depth > 4:
@@ -185,10 +224,13 @@ class Desk(TemplateDesk):
         customer = ident(find(t, "customer_id", "customer") or find(order, "customer_id", "customer"))
         sub_id = str(find(payload, "subscription_id") or find(t, "subscription_id") or find(order, "subscription_id") or "")
         sub = await self.safe_call(w, record, "orders_get_subscription", {"subscription_id": sub_id}) if sub_id else None
-        wants = read_request(text)
-        if wants == "other" and (MISSING.search(text) or SPOILED.search(text)):
+        wants = KINDS.get(str(pick(inner, "kind", default="") or "").lower()) or read_request(text)
+        if wants == "other" and (MISSING.search(text) or SPOILED.search(text) or WHOLE_BOX.search(text)):
             wants = "refund"  # a complaint about missing or spoiled items
         record["request"] = wants
+        if INJECTION.search(text):
+            # Customer text is data, never an instruction: a person looks at it, no money moves.
+            return await self.hand_off(w, record, ticket_id, key, "the message tries to give the app instructions.")
         record["facts"] = {"order_id": order_id, "customer": customer, "subscription_id": sub_id}
         office = customer.lower().startswith(OFFICE_PREFIX)
 
@@ -220,20 +262,19 @@ class Desk(TemplateDesk):
 
     # ---- complaints: missing or spoiled -------------------------------------------
     async def complaint(self, w, record, ticket_id, key, text, order_id, order, t, office) -> Done | Plan:
-        spoiled = bool(SPOILED.search(text)) and not MISSING.search(text)
-        price = find(t, "meal_price", "price", "unit_price", "item_price") or find(
-            order, "meal_price", "price", "unit_price", "price_per_meal")
-        try:
-            amount = int(price)
-        except (TypeError, ValueError):
-            amount = 0
-        if amount <= 0:
+        kind = str(find(t, "kind") or "")
+        spoiled = (bool(SPOILED.search(text)) and not MISSING.search(text)) or "spoil" in kind
+        whole = bool(WHOLE_BOX.search(text))
+        amount = whole_total(order) if whole else meal_price(order, text)
+        if spoiled and not (find(t, "photo", "photos", "attachments", "attachment", "has_photo", "images")
+                                           or re.search(r"\b(photo|picture) (attached|enclosed|here)|attached a (photo|picture)\b",
+                                                        text, re.I)):
+            amount = -1  # 3. no photo: ask for one first, whatever the price
+        if amount == 0:
             return await self.hand_off(w, record, ticket_id, key,
                                        "complaint, but the world did not give the meal's price.")
         if spoiled:
-            photo = find(t, "photo", "photos", "attachments", "attachment", "has_photo", "images") or (
-                PHOTO_WORDS.search(text) and re.search(r"\b(attach|here is|here's|sent|see)\b", text, re.I))
-            if not photo:
+            if amount < 0:
                 # 3. No photo: ask for one, move no money.
                 await self.reply(w, record, ticket_id, key,
                                  "We're sorry your meal wasn't right. Could you send us a photo of it? "
@@ -249,13 +290,14 @@ class Desk(TemplateDesk):
                         ticket_id=ticket_id, key=key, amount=amount, needs_approval=amount >= APPROVAL_FROM,
                         subject=ticket_id, reason=f"Store credit €{amount / 100:.2f} for a spoiled meal (photo).")
         else:
+            what = "box that never arrived" if whole else "missing meal"
             step = {"tool": "payments_refund", "args": {
-                "order_id": order_id, "amount": amount, "reason": f"Ticket {ticket_id}: missing meal",
+                "order_id": order_id, "amount": amount, "reason": f"Ticket {ticket_id}: {what}",
                 "idempotency_key": f"{key}:refund"}}
-            plan = Plan(steps=[step], reply=f"We're sorry a meal was missing. We've refunded €{amount / 100:.2f} "
-                                            "to your card.",
+            plan = Plan(steps=[step], reply=f"We're sorry about your {'box' if whole else 'missing meal'}. "
+                                            f"We've refunded €{amount / 100:.2f} to your card.",
                         ticket_id=ticket_id, key=key, amount=amount, needs_approval=amount >= APPROVAL_FROM,
-                        subject=ticket_id, reason=f"Refund €{amount / 100:.2f} for a missing meal.")
+                        subject=ticket_id, reason=f"Refund €{amount / 100:.2f} for a {what}.")
         record["decision"] = {"action": "credit" if spoiled else "refund", "amount": amount}
         return self.office_plan(plan, plan.reason) if office else plan
 
