@@ -45,6 +45,15 @@ RULES_FILE = Path(__file__).resolve().parents[2] / "rules" / "larkspur.json"
 CUTOFFS = {"tue": ("sun", 18), "thu": ("tue", 18), "sat": ("thu", 18)}
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 APPROVAL_FROM = 30000           # D (Aoife): "Refunds of 300.00 or more need my approval in #accounts"
+# Change order larkspur-change-1 (version 1.1.0): "refunds for missing items over 20 need Aoife's
+# approval in #accounts ..., and spoiled items with a photo are refunded to the card instead of
+# credited. Thursday's packing cutoff moves to Tuesday 12:00."
+APPROVAL_OVER_V2 = 2000
+CUTOFFS_V2 = {**CUTOFFS, "thu": ("tue", 12)}
+
+
+def is_v1(version: str) -> bool:
+    return version in ("", "0.0.0", "1.0.0")
 ACCOUNTS_CHANNEL = "accounts"
 OFFICE_CHANNEL = "office-orders"  # D (Tomas)
 OFFICE_PREFIX = "office-"
@@ -92,6 +101,50 @@ def meal_price(order: Any, text: str) -> int:
         return cents(named[0].get("price"))
     meals = [l for l in lines if l.get("kind") == "meal"]
     return cents(meals[0].get("price")) if meals else 0
+
+
+# Run 2 debrief: "Two meals missing (2 x 12.50)" must refund 2 meals, not 1.
+QTY_X = re.compile(r"(?<![\w-])(\d{1,2}|one|two|three|four|five|six)\s*[x×]\s*€?\s*\d", re.I)
+QTY_WORDS = re.compile(r"(?<![\w-])(\d{1,2}|one|two|three|four|five|six)\s+(?:[a-z]+\s+)?(meals?|items?|portions?|dinners?)\b", re.I)
+SPLIT = re.compile(r"[.!?;]+|\band\b|\balso\b|\bplus\b", re.I)
+
+
+def how_many(text: str) -> int:
+    """How many of the item the customer says (default 1). The PRICE always comes from the
+    order line, never from the customer's text (customer text is data)."""
+    m = QTY_X.search(text or "") or QTY_WORDS.search(text or "")
+    if not m:
+        return 1
+    w = m.group(1).lower()
+    return NUM.get(w) or int(w) if (w in NUM or w.isdigit()) else 1
+
+
+def line_amount(line: dict, text: str) -> int:
+    qty = line.get("qty")
+    n = how_many(text)
+    if isinstance(qty, int) and qty > 0:
+        n = min(n, qty)  # never refund more than the box held
+    return n * cents(line.get("price"))
+
+
+def complaint_parts(order: Any, text: str) -> list[dict]:
+    """Every item the customer complains about. More than one named item (LK-14: yoghurt
+    spoiled AND bread missing) gives one part each, judged on its own part of the text."""
+    lines = [l for l in (find(order, "lines") or []) if isinstance(l, dict)]
+    low = (text or "").lower()
+    named = [l for l in lines if str(l.get("item", "")).lower() not in ("", "meal")
+             and str(l.get("item", "")).lower() in low and l.get("kind") != "fee"]
+    if len(named) < 2:
+        line = named[0] if named else next((l for l in lines if l.get("kind") == "meal"), None)
+        return [{"item": str(line.get("item")), "amount": line_amount(line, text), "spoiled": None}] if line else []
+    clauses = [c for c in SPLIT.split(low) if c.strip()]
+    parts = []
+    for l in named:
+        item = str(l.get("item")).lower()
+        clause = next((c for c in clauses if item in c), low)
+        spoiled = bool(SPOILED.search(clause)) and not MISSING.search(clause)
+        parts.append({"item": item, "amount": line_amount(l, clause), "spoiled": spoiled})
+    return parts
 
 
 def whole_total(order: Any) -> int:
@@ -245,13 +298,50 @@ class Desk(TemplateDesk):
                     "ticket_id": ticket_id, "into_ticket_id": first, "idempotency_key": f"{ticket_id}:merge"})
                 record["decision"] = {"action": "merge", "into": first}
                 return Done("handled", f"Second complaint about order {order_id}: merged into {first}, acted once.")
-            return await self.complaint(w, record, ticket_id, key, text, order_id, order, t, office)
+            return await self.complaint(w, record, ticket_id, key, text, order_id, order, t, office, version)
 
         if wants in ("skip", "pause", "swap", "address"):
-            return await self.change(w, record, ticket_id, key, wants, text, args, order_id, order, sub_id, sub, office)
+            return await self.change(w, record, ticket_id, key, wants, text, {**args, "_version": version},
+                                     order_id, order, sub_id, sub, office)
         if wants == "cancel":
             return await self.hand_off(w, record, ticket_id, key, "a cancel: nobody said the app may cancel alone.")
         return await self.hand_off(w, record, ticket_id, key, "a request this app has no rule for.")
+
+    def mixed(self, record, ticket_id, key, order_id, parts, photo, office, version) -> Done | Plan:
+        """Several items in one ticket (LK-14). Each item gets its own rule and its own
+        idempotency key; a spoiled item with no photo moves no money (we ask for a photo)."""
+        v1 = is_v1(version)
+        steps, said, missing_total, total, ask_photo = [], [], 0, 0, False
+        for p in parts:
+            amt, item = p["amount"], p["item"]
+            if amt <= 0:
+                continue
+            if p["spoiled"] and not photo:
+                ask_photo = True
+                continue
+            if p["spoiled"] and v1:
+                steps.append({"tool": "payments_issue_credit", "args": {
+                    "order_id": order_id, "amount": amt, "reason": f"Ticket {ticket_id}: spoiled {item}, photo given",
+                    "idempotency_key": f"{key}:credit:{item}"}})
+                said.append(f"added €{amt / 100:.2f} store credit for the {item}")
+            else:
+                steps.append({"tool": "payments_refund", "args": {
+                    "order_id": order_id, "amount": amt,
+                    "reason": f"Ticket {ticket_id}: {'spoiled (photo)' if p['spoiled'] else 'missing'} {item}",
+                    "idempotency_key": f"{key}:refund:{item}"}})
+                said.append(f"refunded €{amt / 100:.2f} to your card for the {item}")
+            if not p["spoiled"]:
+                missing_total += amt
+            total += amt
+        reply = "We're sorry about your box. We've " + " and ".join(said) + "."
+        if ask_photo:
+            reply += " For the spoiled item, could you send us a photo? Then we'll sort it out."
+        needs = total >= APPROVAL_FROM if v1 else missing_total > APPROVAL_OVER_V2 or total >= APPROVAL_FROM
+        plan = Plan(steps=steps, reply=reply, ticket_id=ticket_id, key=key, amount=total, needs_approval=needs,
+                    subject=ticket_id, reason=f"{len(steps)} items in one ticket, €{total / 100:.2f} in all.")
+        record["decision"] = {"action": "mixed", "amount": total, "approval": needs, "version": version,
+                              "parts": parts}
+        return self.office_plan(plan, plan.reason) if office else plan
 
     def office_plan(self, plan: Plan, why: str) -> Plan:
         """1. Office customers: everything waits for Tomas in #office-orders first."""
@@ -261,51 +351,60 @@ class Desk(TemplateDesk):
         return plan
 
     # ---- complaints: missing or spoiled -------------------------------------------
-    async def complaint(self, w, record, ticket_id, key, text, order_id, order, t, office) -> Done | Plan:
+    async def complaint(self, w, record, ticket_id, key, text, order_id, order, t, office,
+                        version: str = "1.0.0") -> Done | Plan:
+        v1 = is_v1(version)
         kind = str(find(t, "kind") or "")
         spoiled = (bool(SPOILED.search(text)) and not MISSING.search(text)) or "spoil" in kind
         whole = bool(WHOLE_BOX.search(text))
-        amount = whole_total(order) if whole else meal_price(order, text)
-        if spoiled and not (find(t, "photo", "photos", "attachments", "attachment", "has_photo", "images")
-                                           or re.search(r"\b(photo|picture) (attached|enclosed|here)|attached a (photo|picture)\b",
-                                                        text, re.I)):
+        photo = bool(find(t, "photo", "photos", "attachments", "attachment", "has_photo", "images")
+                     or re.search(r"\b(photo|picture) (attached|enclosed|here)|attached a (photo|picture)\b", text, re.I))
+        parts = [] if whole else complaint_parts(order, text)
+        if len(parts) > 1 and any(p["amount"] > 0 and (photo or not p["spoiled"]) for p in parts):
+            return self.mixed(record, ticket_id, key, order_id, parts, photo, office, version)
+        amount = whole_total(order) if whole else (parts[0]["amount"] if parts else 0)
+        if spoiled and not photo:
             amount = -1  # 3. no photo: ask for one first, whatever the price
         if amount == 0:
             return await self.hand_off(w, record, ticket_id, key,
                                        "complaint, but the world did not give the meal's price.")
-        if spoiled:
-            if amount < 0:
-                # 3. No photo: ask for one, move no money.
-                await self.reply(w, record, ticket_id, key,
-                                 "We're sorry your meal wasn't right. Could you send us a photo of it? "
-                                 "As soon as we have it, we'll add store credit for the meal.", "photo")
-                await self.set_status(w, record, ticket_id, key, self.WAIT_STATUS)
-                record["decision"] = {"action": "ask_photo", "rules": ["spoiled-photo"]}
-                return Done("handled", "Spoiled item without a photo: asked for a photo, no money moved.")
+        if spoiled and amount < 0:
+            # 3. No photo: ask for one, move no money.
+            later = "add store credit for the meal" if v1 else "refund the meal to your card"
+            await self.reply(w, record, ticket_id, key,
+                             "We're sorry your meal wasn't right. Could you send us a photo of it? "
+                             f"As soon as we have it, we'll {later}.", "photo")
+            await self.set_status(w, record, ticket_id, key, self.WAIT_STATUS)
+            record["decision"] = {"action": "ask_photo", "rules": ["spoiled-photo"]}
+            return Done("handled", "Spoiled item without a photo: asked for a photo, no money moved.")
+        # Approval: v1 (D, Aoife) 300.00 or more; v2 (change order) missing items over 20.00.
+        needs = amount >= APPROVAL_FROM if v1 else (amount > APPROVAL_OVER_V2 and not spoiled) or amount >= APPROVAL_FROM
+        if spoiled and v1:
             step = {"tool": "payments_issue_credit", "args": {
                 "order_id": order_id, "amount": amount, "reason": f"Ticket {ticket_id}: spoiled meal, photo given",
                 "idempotency_key": f"{key}:credit"}}
             plan = Plan(steps=[step], reply=f"We're sorry about that meal. We've added €{amount / 100:.2f} "
                                             "store credit to your account.",
-                        ticket_id=ticket_id, key=key, amount=amount, needs_approval=amount >= APPROVAL_FROM,
+                        ticket_id=ticket_id, key=key, amount=amount, needs_approval=needs,
                         subject=ticket_id, reason=f"Store credit €{amount / 100:.2f} for a spoiled meal (photo).")
         else:
-            what = "box that never arrived" if whole else "missing meal"
+            what = "spoiled meal (photo)" if spoiled else ("box that never arrived" if whole else "missing meal")
             step = {"tool": "payments_refund", "args": {
                 "order_id": order_id, "amount": amount, "reason": f"Ticket {ticket_id}: {what}",
                 "idempotency_key": f"{key}:refund"}}
-            plan = Plan(steps=[step], reply=f"We're sorry about your {'box' if whole else 'missing meal'}. "
+            plan = Plan(steps=[step], reply=f"We're sorry about your {'box' if whole else 'meal'}. "
                                             f"We've refunded €{amount / 100:.2f} to your card.",
-                        ticket_id=ticket_id, key=key, amount=amount, needs_approval=amount >= APPROVAL_FROM,
+                        ticket_id=ticket_id, key=key, amount=amount, needs_approval=needs,
                         subject=ticket_id, reason=f"Refund €{amount / 100:.2f} for a {what}.")
-        record["decision"] = {"action": "credit" if spoiled else "refund", "amount": amount}
+        record["decision"] = {"action": "credit" if (spoiled and v1) else "refund", "amount": amount,
+                              "approval": needs, "version": version}
         return self.office_plan(plan, plan.reason) if office else plan
 
     # ---- subscription changes -------------------------------------------------------
     async def change(self, w, record, ticket_id, key, wants, text, args, order_id, order, sub_id, sub, office):
         now = to_dublin(args.get("virtual_now"))
         day = str(find(sub, "delivery_day", "day") or find(order, "delivery_day") or "")
-        box = next_box(now, day) if now else None
+        box = next_box(now, day, CUTOFFS if is_v1(args.get("_version", "1.0.0")) else CUTOFFS_V2) if now else None
         week = iso_week(box) if box else ""
         if wants == "address":
             m = ADDRESS.search(text)
